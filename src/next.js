@@ -569,14 +569,14 @@ function rotateLook(){
  look=(look+1)%looks.length;try{localStorage.duskmireLook=looks[look]}catch{}
  art.frame=-1;sound(494,740,.12,'triangle',.14)
 }
-let art={index:-1,frame:-1},pond={frame:-1,draw:MagicArt.items[5][0]()};
+let art={index:-1,frame:-1},pond={draw:MagicArt.items[5][0]()};
 const pondKeys=Object.keys(MagicArt.items[5][1].palette);
 function updatePond(){
- let tick=floor(time*15);
- if(pond.frame===tick)return;
- pond.frame=tick;
- let frame=pond.draw(tick/15);
- pond.rows=frame.color.split('\n').map(row=>Array.from(row,c=>pondKeys.indexOf(c)))
+ // Loop the background shimmer; interactive waves are evaluated live.
+ let tick=abs(36-floor(time*12)%72);
+ if(pond.cache?.[tick]){pond.rows=pond.cache[tick];return}
+ let frame=pond.draw(tick/12);pond.cache??=[];
+ pond.cache[tick]=pond.rows=frame.color.split('\n').map(row=>Array.from(row,c=>pondKeys.indexOf(c)))
 }
 function panorama(index,wide=false){
  let t=performance.now()/1000,tick=floor(t*(wide?2:7));
@@ -620,6 +620,8 @@ const ink=tones.map(rgb=>Array.from({length:16},(_,i)=>'rgb('+rgb.map(v=>round(v
 const alphabet=Array.from({length:95},(_,i)=>String.fromCharCode(i+32)).join('');
 const atlas=surface(95*19*2,13*16*26),brush=atlas.getContext('2d');
 const glyphIndex={};
+const medium=surface(190*10,208*14),mid=medium.getContext('2d');
+const compact=surface(190*6,208*8),small=compact.getContext('2d');
 
 const palettes=[[],[8,10,9,12],[21,22,3,13],[23,14,9,12],[24,2,1,13],[17,18,16,19]];
 function sceneArt(){
@@ -679,13 +681,15 @@ function buildLand(){wind.length=0;tiles.clear();data.clear();order=0;under.getC
  [...alphabet].forEach((ch,i)=>{glyphIndex[ch]=i;
  for(let t=0;t<ink.length;t++)for(let l=0;l<16;l++){
  brush.fillStyle=ink[t][l];brush.fillText(ch,(i+(t%2)*95)*19+9,((t>>1)*16+l)*26+13)
- }});}
+ }});mid.imageSmoothingQuality='high';mid.drawImage(atlas,0,0,medium.width,medium.height);small.imageSmoothingQuality='high';small.drawImage(atlas,0,0,compact.width,compact.height);}
  grow()
 }
 function glyph(ch,x,y,c,l,w,h){
  if(!ch||ch===' ')return;
  if(g.canvas===under)remember(x,y,[ch,x,y,c,l,w,h,order++]);
  let id=glyphIndex[ch]||1;
+ if(w<7&&mode==='run'&&focus>=1.38){g.drawImage(medium,(id+(c%2)*95)*10,((c>>1)*16+clamp(l|0,0,15))*14,10,14,x-w*.5,y-h*.5,w,h);return}
+ if(w<7&&mode==='run'){g.drawImage(compact,(id+(c%2)*95)*6,((c>>1)*16+clamp(l|0,0,15))*8,6,8,x-w*.5,y-h*.5,w,h);return}
  g.drawImage(atlas,(id+(c%2)*95)*19,((c>>1)*16+clamp(l|0,0,15))*26,18,26,x-w*.5,y-h*.5,w,h)
 }
 const wind=[],under=surface(3520,2850),tiles=new Map(),data=new Map();
@@ -823,9 +827,11 @@ function waterField(x0,y0,w,h){
  g.restore()
 }
 // A depth-tested orthographic rasterizer. The fragment output is a glyph and a shade.
+const occupied=new Uint16Array(144*144),rowMin=new Uint8Array(144),rowMax=new Int16Array(144);
+let pixels=0;
 const size=144,N=size*size,depth=new Float32Array(N),value=new Float32Array(N),material=new Uint8Array(N),projected=new Float32Array(4096);
 function project(root,cell){
- depth.fill(-999);
+ depth.fill(-999);pixels=0;rowMin.fill(size);rowMax.fill(-1);
  root.traverseVisible(m=>{
  if(!m.isMesh)return;
  const P=m.geometry.attributes.position.array,I=m.geometry.index.array,E=m.matrixWorld.elements,A=projected;
@@ -844,7 +850,9 @@ function project(root,cell){
  let s=((i-x)*V-(j-y)*U)/det,t=((j-y)*u-(i-x)*v)/det;
  if(s<0||t<0||s+t>1)continue;
  let d=z+w*s+Z*t,id=i+j*size;
- if(d>depth[id]){depth[id]=d;material[id]=m.pattern?m.pattern[n/3]:m.tone;value[id]=m.tone===5||m.tone===6?1:lum}
+ if(d>depth[id]){
+ if(depth[id]===-999){occupied[pixels++]=id;if(i<rowMin[j])rowMin[j]=i;if(i>rowMax[j])rowMax[j]=i}
+ depth[id]=d;material[id]=m.pattern?m.pattern[n/3]:m.tone;value[id]=m.tone===5||m.tone===6?1:lum}
  }
  }
  })
@@ -861,8 +869,8 @@ function figure(o,dt,inspect=false){
  for(let n=3;n;n--){
  let dist=n*29*min(1,(.24-o.dashTime)*10);
  g.globalAlpha=fade*(4-n)*.19;
- for(let id=n;id<N;id+=4)if(depth[id]>-900)
- text(id%3?'=':'+',a+(id%size-72)*cell-o.dx*dist,y0+((id/size|0)-72)*h-o.dy*dist,9,teal);
+ for(let i=n;i<pixels;i+=6){let id=occupied[i];
+ text(id%3?'=':'+',a+(id%size-72)*cell-o.dx*dist,y0+((id/size|0)-72)*h-o.dy*dist,9,teal);}
  }
  g.restore()
  }
@@ -870,13 +878,13 @@ function figure(o,dt,inspect=false){
  g.fillStyle=paper;
  for(let j=0;j<size;j++){
  let y=y0+(j-72)*h;if(water&&y>b+foot)continue;
- for(let i=0;i<size;i++){
+ for(let i=rowMin[j];i<=rowMax[j];i++){
  let id=i+j*size;if(depth[id]<-900)continue;
  let start=i;while(i+1<size&&depth[j*size+i+1]>-900)i++;
  g.fillRect(a+(start-72-.73)*cell,y-h*.64,(i-start+1.5)*cell,h*1.28)
  }}
- for(let id=0;id<N;id++){
- if(depth[id]<-900)continue;
+ for(let index=0;index<pixels;index++){
+ let id=occupied[index];
  let x=a+(id%size-72)*cell,y=y0+((id/size|0)-72)*h;
  if(water&&y>b+foot)continue;
  let c=material[id],f=value[id],edge=depth[id+1]<-900||depth[id-1]<-900;
@@ -889,9 +897,9 @@ function figure(o,dt,inspect=false){
  glyph(ch,x,y,c,l,cell*1.23,h*1.16);
  if(water){let ry=2*(b+foot)-y;if(wet(x,ry))glyph(ch,x+tideAt(x,ry),ry,c,l*.57,cell*1.22,h*1.16)}
  }
- if(inspect)return;
- if(p)text('Warden',a,b-122,15,'#edece1');
- else if(o.hp<o.max&&k!==3)text('['+'#'.repeat(Math.ceil(8*o.hp/o.max)).padEnd(8,'-')+']',a,b-[86,58,112,170,52,82,94][k],14,'#ffc2a7')
+ if(inspect||!p)return;
+ text('Warden',a,b-122,15,'#edece1');
+
 }
 function button(x,y,w,h,fn){btns.push({x,y,w,h,fn});return mouse.used&&mouse.x>x&&mouse.y>y&&mouse.x<x+w&&mouse.y<y+h}
 
@@ -906,18 +914,29 @@ function frame(x,y,w,h,c,b){
 }
 function keycap(t,x,y,w){text('['+t+']',x,y,20,gold)}
 function heading(t,x,y,s){text(t,x,y,s,white)}
-// Reuse projected enemy poses between animation ticks. Position and combat
-// still update every frame. Stagger the poses to avoid synchronized spikes.
+// Refresh oldest visible poses first; independently composite each actor at
+// its current position. Damage bars and hit sparks remain frame accurate.
 function actor(o,dt){
- if(o===player||o.k===3||o.age<.58||focus>1.38)return figure(o,dt);
- let tick=floor(time*16+o.phase),key=look+':'+o.hp+':'+(o.flash>0)+':'+wet(o.x,o.y+feetOffset[o.k]);
- if(!o.sprite)o.sprite=surface(272,474);
- if(o.tick!==tick||o.key!==key){
- let prev=g;g=o.sprite.getContext('2d');g.resetTransform();g.clearRect(0,0,272,474);
- g.translate(136-o.x,167-o.y);figure(o,min(.09,time-(o.drawn??(time-dt))));
- g=prev;o.drawn=time;o.key=key;o.tick=tick;
+ if(o===player||o.age<.58)return figure(o,dt);
+ let k=o.k,a=o.x,b=o.y,boss=k===3,scale=focus>1.38?1.6:1;
+ let w=boss?400:258,h=boss?680:466,top=boss?246:165;
+ if(!o.sprite||o.scale!==scale){o.sprite=surface(round(w*scale),round(h*scale));o.scale=scale;o.drawn=undefined}
+ if(o.refresh||o.drawn===undefined||o.style!==look){
+ let prev=g;g=o.sprite.getContext('2d');g.setTransform(scale,0,0,scale,0,0);g.clearRect(0,0,w,h);
+ g.translate(w/2-a,top-b);figure(o,min(.1,time-(o.drawn??(time-dt))));
+ g=prev;o.drawn=time;o.style=look;o.refresh=false;
  }
- g.drawImage(o.sprite,o.x-136,o.y-167)
+ g.drawImage(o.sprite,a-w/2,b-top,w,h);
+  if(o.hp<o.max&&k!==3)text('['+'#'.repeat(Math.ceil(8*o.hp/o.max)).padEnd(8,'-')+']',a,b-[86,58,112,170,52,82,94][k],14,'#ffc2a7')
+}
+function drawActors(dt){
+ let visible=mobs.filter(o=>abs(o.x-cx)<W/2/focus+160&&abs(o.y-cy)<H/2/focus+210);
+ let due=visible.filter(o=>o.age>=.58&&o.drawn!==undefined&&time-o.drawn>(o.k===3?.034:.056));
+ for(let o of due)o.priority=(time-o.drawn)*(o.k===3?1.8:1)+(o.flash>.05?.035:0);
+ due.sort((a,b)=>b.priority-a.priority);
+ for(let i=0;i<min(due.length,dt>.022?2:3);i++)due[i].refresh=true;
+ visible.push(player);visible.sort((a,b)=>a.y-b.y);
+ for(let o of visible)actor(o,dt)
 }
 function renderWorld(dt){
  if(mode!=="run")return;
@@ -950,7 +969,7 @@ function renderWorld(dt){
  text('<     >',d.x,y,19,teal);sigil(3,d.x,y,'#ff977b',12-d.t);
  text('~==~',d.x,d.y+23,14,teal);g.restore()
  }
- for(let o of [...mobs,player].sort((a,b)=>a.y-b.y))if(abs(o.x-cx)<W/2/focus+160&&abs(o.y-cy)<H/2/focus+180)actor(o,dt);
+ drawActors(dt);
  let muzzle=player.muzzle;
  if(muzzle&&time-muzzle.start<.135){
  let {a,x,y,n,start}=muzzle,t=(time-start)/.135;
