@@ -6,7 +6,7 @@ function rand(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/429496
 const R=(a,b)=>mix(a,b,rand()),pick=a=>a[floor(rand()*a.length)];
 function surface(w,h){let a=document.createElement('canvas');a.width=w;a.height=h;return a}
 let g=ctx;
-const X0=1760,Y0=1130,land=surface(2*X0,2850);
+const X0=1760,Y0=1130,land={height:2850};
 // Entry, enemy bearings, bridge centres and slopes, dry islands.
 const regions=[null,
  [[0,0],[0,2,3,5],[[570,.35]],[]],
@@ -122,9 +122,27 @@ function drawWarnings(){
  for(let i=55;i<=331;i+=17)text(i%2?'X':'+',m.x+cos(m.lock)*i,m.y+sin(m.lock)*i,20,'#edabff')
  }
 }
+// Reduce backing resolution only after sustained frame misses, preserving
+// the camera, input coordinates, simulation rate and CSS layout.
+let quality=1,windowTime=0,frames=0,fastWindows=0;
+function adapt(dt){
+ if(dt<=0||dt>.1||document.hidden)return;
+ windowTime+=dt;frames++;
+ if(windowTime<1.5)return;
+ let avg=windowTime/frames,old=quality;
+ frames=windowTime=0;
+ fastWindows=avg<.018?fastWindows+1:0;
+ if(avg>.022)quality=max(.76,quality-.12);
+ else if(fastWindows>=5){quality=min(1,quality+.12);fastWindows=0}
+ if(quality!==old)setBackingSize()
+}
+function setBackingSize(){
+ let w=innerWidth,h=innerHeight;
+ px=min(devicePixelRatio||1,1.65,max(.65,sqrt(2200000/(w*h))))*quality;
+ screenCanvas.width=round(w*px);screenCanvas.height=round(h*px)
+}
 function resize(){
- let w=innerWidth,h=innerHeight;px=min(devicePixelRatio||1,2,max(1,sqrt(3100000/(w*h))));
- screenCanvas.width=round(w*px);screenCanvas.height=round(h*px);
+ let w=innerWidth,h=innerHeight;setBackingSize();
  zoom=min(w/1190,h/790,max(w/1536,h/950));
  if(w/h<1.15)zoom=w/950;
  W=w/zoom;H=h/zoom;ctx.imageSmoothingEnabled=false;mouse.x=W*.68;mouse.y=H*.5;mouse.used=false
@@ -579,7 +597,7 @@ function updatePond(){
  pond.cache[tick]=pond.rows=frame.color.split('\n').map(row=>Array.from(row,c=>pondKeys.indexOf(c)))
 }
 function panorama(index,wide=false){
- let t=performance.now()/1000,tick=floor(t*(wide?2:7));
+ let t=performance.now()/1000,tick=wide?0:floor(t*7)+1;
  if(art.index!==index){
  let [create,meta]=MagicArt.items[index];art={index,draw:create(),meta,frame:-1,image:surface(meta.cols*10,meta.rows*14)}
  }
@@ -670,29 +688,79 @@ function sceneArt(){
 }
 function weather(x,y,w,h){
  if(wave===1)return;
- for(let i=0;i<220;i++){
+ for(let i=0;i<220*quality*quality;i++){
  let a=x+((i*239.37+time*22+14*sin(i+time)-x)%w+w)%w;
  let b=y+((i*117.66+time*(wave===4?-49:30)-y)%h+h)%h;
  glyph(['','','~','*',"'","+" ][wave],a,b,palettes[wave][3],6+5*sin(i+time*2),9,12)
  }
 }
-function buildLand(){wind.length=0;tiles.clear();data.clear();order=0;under.getContext('2d').resetTransform();if(!glyphIndex.A){brush.clearRect(0,0,atlas.width,atlas.height);
+function buildLand(){
+ tiles.clear();under?.close?.();
+ if(nextLand?.wave===wave){
+ under=nextLand.image;wind=nextLand.wind;data=nextLand.data;nextLand=null;requested=0;prepareLand();return
+ }
+ under=surface(3520,2850);wind=[];data=new Map();order=0;if(!glyphIndex.A){brush.clearRect(0,0,atlas.width,atlas.height);
  brush.font='bold 24px Consolas,monospace';brush.textAlign='center';brush.textBaseline='middle';
  [...alphabet].forEach((ch,i)=>{glyphIndex[ch]=i;
  for(let t=0;t<ink.length;t++)for(let l=0;l<16;l++){
  brush.fillStyle=ink[t][l];brush.fillText(ch,(i+(t%2)*95)*19+9,((t>>1)*16+l)*26+13)
  }});mid.imageSmoothingQuality='high';mid.drawImage(atlas,0,0,medium.width,medium.height);small.imageSmoothingQuality='high';small.drawImage(atlas,0,0,compact.width,compact.height);}
- grow()
+ grow();prepareLand()
 }
 function glyph(ch,x,y,c,l,w,h){
  if(!ch||ch===' ')return;
  if(g.canvas===under)remember(x,y,[ch,x,y,c,l,w,h,order++]);
  let id=glyphIndex[ch]||1;
- if(w<7&&mode==='run'&&focus>=1.38){g.drawImage(medium,(id+(c%2)*95)*10,((c>>1)*16+clamp(l|0,0,15))*14,10,14,x-w*.5,y-h*.5,w,h);return}
+ if((w<7&&mode==='run'&&focus>=1.38)||(mode==='run'&&w<=11&&focus<1.38&&w>=7)){g.drawImage(medium,(id+(c%2)*95)*10,((c>>1)*16+clamp(l|0,0,15))*14,10,14,x-w*.5,y-h*.5,w,h);return}
  if(w<7&&mode==='run'){g.drawImage(compact,(id+(c%2)*95)*6,((c>>1)*16+clamp(l|0,0,15))*8,6,8,x-w*.5,y-h*.5,w,h);return}
  g.drawImage(atlas,(id+(c%2)*95)*19,((c>>1)*16+clamp(l|0,0,15))*26,18,26,x-w*.5,y-h*.5,w,h)
 }
-const wind=[],under=surface(3520,2850),tiles=new Map(),data=new Map();
+const tiles=new Map();
+let wind=[],under,data,scenery,nextLand,requested=0;
+// Generate one map ahead. Keep the detail commands packed until zoom requests them.
+function terrainThread(){
+ let wave,atlas,g,under,wind,data,seed,order,ctx=null;
+ const glyphIndex={},mode='terrain',focus=1;
+ onmessage=e=>{
+ if(e.data.atlas){atlas=new OffscreenCanvas(e.data.atlas.width,e.data.atlas.height);atlas.getContext('2d',{willReadFrequently:true}).drawImage(e.data.atlas,0,0);e.data.atlas.close();for(let i=32;i<=126;i++)glyphIndex[String.fromCharCode(i)]=i-32;return}
+ wave=e.data.wave;seed=e.data.seed;order=0;data=new Map();wind=[];
+ under=new OffscreenCanvas(3520,2850);under.getContext('2d',{willReadFrequently:true});grow();
+ let image=under.transferToImageBitmap(),transfer=[image];
+ for(let [key,list] of data){
+ let buf=new Float32Array(list.length*8);
+ for(let i=0;i<list.length;i++){let item=list[i];item[0]=item[0]?item[0].charCodeAt(0):0;buf.set(item,i*8)}
+ data.set(key,buf);transfer.push(buf.buffer)
+ }
+ postMessage({image,wind,data,wave},transfer);data=under=null
+ }
+}
+function prepareLand(){
+ if(!window.OffscreenCanvas||!window.Worker||!window.createImageBitmap)return;
+ if(!scenery){
+ let src='const {PI,sin,cos,abs,min,max,sqrt,floor,round,atan2,hypot}=Math,X0=1760,Y0=1130,paper="#080912",regions='+JSON.stringify(regions)+',palettes='+JSON.stringify(palettes)+';\n';
+ let local=[rand,sceneArt,crossing,dry,glyph,remember,grow].join('\n');
+ for(let [key,fn] of Object.entries({clamp,mix,R,pick,shore,farBank,wet}))local+='\nconst '+key+'='+fn+';';
+ src+='('+terrainThread.toString().replace('onmessage=',local+'\nonmessage=')+')()';
+ let url=URL.createObjectURL(new Blob([src],{type:'text/javascript'}));
+ try{scenery=new Worker(url)}catch{return}finally{URL.revokeObjectURL(url)}
+ scenery.onerror=()=>{scenery?.terminate();scenery=null};
+ scenery.onmessage=({data:d})=>{if(d.wave!==requested)d.image.close();else nextLand=d};
+ createImageBitmap(atlas).then(bitmap=>{
+ if(!scenery){bitmap.close();return}
+ scenery.postMessage({atlas:bitmap},[bitmap]);scenery.loaded=true;prepareLand()
+ }).catch(()=>{scenery.terminate();scenery=null});
+ }
+ if(!scenery.loaded)return;
+ let target=wave===5?1:wave+1;
+ if(requested===target)return;
+ nextLand?.image.close();nextLand=null;requested=target;
+ scenery.postMessage({wave:target,seed:seed^target})
+}
+function* tileCommands(key){
+ let list=data.get(key);if(!list)return;
+ if(Array.isArray(list)){yield* list;return}
+ for(let i=0;i<list.length;i+=8)yield [list[i]?String.fromCharCode(list[i]):null,list[i+1],list[i+2],list[i+3],list[i+4],list[i+5],list[i+6],list[i+7]]
+}
 function remember(x,y,cmd){
  let key=floor((x+X0)/200)+32*floor((y+Y0)/200);
  if(!data.has(key))data.set(key,[]);data.get(key).push(cmd)
@@ -703,7 +771,7 @@ function detail(x,y,w,h){
  if(!tiles.has(key)){
  let prev=g,t=surface(400,400);g=t.getContext('2d');g.scale(2,2);g.translate(-ox,-oy);g.fillStyle=paper;g.fillRect(ox,oy,200,200);
  let cmds=[];
- for(let b=-1;b<=1;b++)for(let a=-1;a<=1;a++)for(let cmd of data.get(key+a+b*32)||[])if(abs(cmd[1]-ox-100)<111&&abs(cmd[2]-oy-100)<111)cmds.push(cmd);
+ for(let b=-1;b<=1;b++)for(let a=-1;a<=1;a++)for(let cmd of tileCommands(key+a+b*32))if(abs(cmd[1]-ox-100)<111&&abs(cmd[2]-oy-100)<111)cmds.push(cmd);
  cmds.sort((a,b)=>a[7]-b[7]);
  for(let [ch,x,y,c,l,w,h] of cmds)if(ch)glyph(ch,x,y,c,l,w,h);else g.fillRect(x,y,w,h);
  if(tiles.size>60)tiles.delete(tiles.keys().next().value);tiles.set(key,t);g=prev
@@ -774,9 +842,34 @@ function grow(){
 
 // The water is a terminal: one printable ASCII character per fixed-width cell.
 // Row strings retain the full text representation of the surface.
+const waterType=surface(950,16*16*14);
+{
+ let pen=waterType.getContext('2d');pen.font='12px Consolas,monospace';pen.textAlign='center';pen.textBaseline='middle';
+ for(let tone of [0,9,10,11,15])for(let l=0;l<16;l++){
+ pen.fillStyle=ink[tone][l];
+ for(let ch of "~-,. =oOQ@*'_8%#0W()/\\")pen.fillText(ch,(ch.charCodeAt(0)-32)*10+5,(tone*16+l)*14+7)
+ }
+}
 const tide=new Float32Array(600*80);
 
 function tideAt(x,y){return tide[(round(y/12)+14)*600+round(x/7.2)+300]||0}
+// The surface is anchored to world coordinates so the camera can pan at
+// full speed between updates. Include an extra border for quick dashes.
+let lake={stamp:-2};
+function drawWater(x,y,w,h){
+ let r=lake,scale=focus>1.38?1.7:1,top=max(-120,y-48),bottom=min(642,y+h+48);
+ if(bottom<=top)return;
+ if(r.level!==wave||r.scale!==scale||time-r.stamp>=(quality<1?1/23:1/30)||x<r.x||x+w>r.end||max(y,-120)<r.y||min(y+h,642)>r.bottom){
+ let left=floor(x)-56,width=Math.ceil(w)+112,height=Math.ceil(bottom-top);
+ let bw=Math.ceil(width*scale/128)*128,bh=Math.ceil(height*scale/128)*128;
+ if(!r.canvas||r.canvas.width<bw||r.canvas.height<bh)r.canvas=surface(max(bw,r.canvas?.width||0),max(bh,r.canvas?.height||0));
+ let prev=g;g=r.canvas.getContext('2d');g.resetTransform();g.clearRect(0,0,r.canvas.width,r.canvas.height);
+ g.setTransform(scale,0,0,scale,-left*scale,-top*scale);
+ waterField(left,top,width,height);g=prev;
+ Object.assign(r,{stamp:time,x:left,y:top,end:left+width,bottom,scale,level:wave})
+ }
+ g.drawImage(r.canvas,r.x,r.y,r.canvas.width/scale,r.canvas.height/scale)
+}
 function waterField(x0,y0,w,h){
  updatePond();tide.fill(0);
  const waves=rings.filter(r=>r.water).map(r=>{
@@ -820,7 +913,7 @@ function waterField(x0,y0,w,h){
  l=max(l*.7,5+power*11);tone=0
  }
  
- if(c!==' '){g.fillStyle=ink[tone][clamp(l|0,0,15)];g.fillText(c,x,y)}
+ if(c!==' ')g.drawImage(waterType,(glyphIndex[c]||1)*10,(tone*16+clamp(l|0,0,15))*14,10,14,x-5,y-7,10,14)
  }
  
  }
@@ -953,7 +1046,7 @@ function renderWorld(dt){
  let s=sin(i*.019+time*1.9+cos(j*.035));
  glyph(s>.42?'/':s<-.42?'\\':'|',i+s*3,j,palettes[wave][0],v+3,11,17)
  }
- waterField(x,y,w,h);drawWarnings();
+ drawWater(x,y,w,h);drawWarnings();
  for(let r of rings){
  if(r.water)continue;
  let t=r.t/r.life,rad=r.rad*(1-t*t),count=max(8,round(rad*.43));
@@ -1143,7 +1236,7 @@ onblur=()=>{if(mode==='run'&&!ready)halt();clearInput()};
 onresize=resize;
 let last=0;
 function loop(ms){
- let dt=last?min(.064,(ms-last)/1000):0;last=ms;
+ let dt=last?min(.064,(ms-last)/1000):0;if(mode==='run'&&last)adapt((ms-last)/1000);last=ms;
  if(mode==='run'){
   time+=dt;for(let left=dt;left>0&&mode==='run';left-=1/100)update(min(.01,left));
   for(let f of fx){f.x+=f.vx*dt;f.y+=f.vy*dt;f.t-=dt}
